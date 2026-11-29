@@ -471,7 +471,7 @@ const FIXED_DIST_LEN = new Uint8Array(30).fill(5);
  * the longest match among near candidates (distance at most 2048): the parse
  * prices both, since a slightly shorter match at a much smaller distance
  * often costs fewer bits than the longest match far away. */
-function findMatches(data, maxChain) {
+function findMatches(data, maxChain, workBudget) {
   const n = data.length;
   const bestLen = new Uint16Array(n);
   const bestDist = new Uint32Array(n);
@@ -513,7 +513,7 @@ function findMatches(data, maxChain) {
         if (bl >= maxLen && nl >= maxLen) break;
         // Work budget per position (counted in compared bytes, never time):
         // past it, further candidates almost never change the parse.
-        if (work > 704) break;
+        if (work > workBudget) break;
       }
       cand = prev[cand];
       tried++;
@@ -767,8 +767,10 @@ function writeBlock(w, tokens, litLen, distLen, dynamic, final) {
  */
 function squeezeDeflate(data) {
   const n = data.length;
-  const maxChain = n <= 1200000 ? 512 : n <= 2500000 ? 224 : 128;
-  const { bestLen, bestDist, nearLen, nearDist } = findMatches(data, maxChain);
+  const maxChain = n <= 1200000 ? 1024 : n <= 2500000 ? 384 : 256;
+  const workBudget = n <= 1200000 ? 2048 : 1024;
+  const iters = n <= 1200000 ? 8 : 6;
+  const { bestLen, bestDist, nearLen, nearDist } = findMatches(data, maxChain, workBudget);
   const BLOCK = 786432;
   const w = new BitWriter();
   for (let start = 0; start < n; start += BLOCK) {
@@ -776,14 +778,12 @@ function squeezeDeflate(data) {
     const final = end === n;
     let [litFreq, distFreq] = gatherStats(data, bestLen, bestDist, start, end);
     let costs = tokenCosts(litFreq, distFreq);
-    let tokens = optimalParse(data, bestLen, bestDist, nearLen, nearDist, start, end, costs.litCost, costs.lenCost, costs.distCost);
-    [litFreq, distFreq] = countTokens(tokens);
-    costs = tokenCosts(litFreq, distFreq);
-    tokens = optimalParse(data, bestLen, bestDist, nearLen, nearDist, start, end, costs.litCost, costs.lenCost, costs.distCost);
-    [litFreq, distFreq] = countTokens(tokens);
-    costs = tokenCosts(litFreq, distFreq);
-    tokens = optimalParse(data, bestLen, bestDist, nearLen, nearDist, start, end, costs.litCost, costs.lenCost, costs.distCost);
-    [litFreq, distFreq] = countTokens(tokens);
+    let tokens = null;
+    for (let it = 0; it < iters; it++) {
+      tokens = optimalParse(data, bestLen, bestDist, nearLen, nearDist, start, end, costs.litCost, costs.lenCost, costs.distCost);
+      [litFreq, distFreq] = countTokens(tokens);
+      costs = tokenCosts(litFreq, distFreq);
+    }
     const emit = tokenCosts(litFreq, distFreq);
     const dynBits = dynamicBlockBits(tokens, emit.litLen, emit.distLen);
     const fixBits = fixedBlockBits(tokens);
@@ -874,7 +874,7 @@ function formsOf(rgba) {
   return forms;
 }
 
-const STRATEGIES = [0, 1, 2, 3, 4, 'minsum', 'pairs'];
+const STRATEGIES = [0, 'minsum', 'pairs', 'entropy'];
 
 function squeeze(image) {
   const { width, height, rgba } = image;
