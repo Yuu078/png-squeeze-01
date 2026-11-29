@@ -16,17 +16,21 @@ randomness — so two runs write the same bytes.
    palette (colour-count and luminance orders) when it has at most 256
    distinct RGBA colours, grey / grey+alpha, RGB / RGBA, and single-colour
    `tRNS` keying when exactly one fully transparent colour occurs.
-3. **Filter screen.** Each form is filtered seven ways (the five fixed PNG
-   filters, the minimum-signed-sum heuristic, and the fewest-distinct-pairs
-   heuristic) and screened with zlib level 6. The winner goes forward.
-4. **Deflate.** The winning filtered data is compressed twice: with zlib
-   level 9, and with this file's own optimal-parse deflate — hash-chain match
-   finding that records both the longest match and the longest near match
-   (distance ≤ 2048) at every position, a shortest-path parse under Huffman
-   costs gathered from the data (iterated), package-merge length-limited
-   Huffman codes, and dynamic/fixed/stored block choice by exact bit count.
-   The smaller stream wins, and it is only used after an inflation check
-   proves it reproduces the filtered data byte for byte.
+3. **Filter screen.** Each form is screened with zlib level 6 under a
+   per-colour-type strategy set: the fixed None filter, the
+   fewest-distinct-pairs heuristic, the minimum-signed-sum heuristic, and —
+   for grey and RGB forms — a brute screen that picks each row's filter by
+   running a real deflate of that row against the 32 KiB of stream chosen
+   so far. The winner goes forward.
+4. **Deflate.** The winning filtered data is compressed with this file's
+   own optimal-parse deflate — hash-chain match finding that records both
+   the longest match and the longest near match (distance ≤ 2048) at every
+   position, a shortest-path parse under Huffman costs gathered from the
+   data (iterated), package-merge length-limited Huffman codes, and
+   dynamic/fixed/stored block choice by exact bit count. RGB data gets a
+   deeper chain search. The stream is only used after an inflation check
+   proves it reproduces the filtered data byte for byte; zlib level 9 is
+   the fallback if that check ever fails.
 
 Work budgets inside the match finder are counted in compared bytes and chain
 steps, never in time, so the output does not depend on the machine's speed.

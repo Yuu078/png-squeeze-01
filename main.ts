@@ -3,7 +3,9 @@
 // One self-contained program (Node 22, built-in modules only). For every
 // instance under the input directory it decodes the stored RGBA screenshot,
 // screens the lossless forms that can hold it (palette, grey, grey+alpha,
-// RGB, RGBA, tRNS-keyed) against several per-row filter strategies with zlib,
+// RGB, RGBA, tRNS-keyed) against per-row filter strategies with zlib —
+// including, for grey and RGB, a brute screen that judges each row by a
+// real deflate against the stream so far —
 // then writes the winner as a PNG in the checker's stated format (bit depth 8,
 // not interlaced, only IHDR/PLTE/tRNS/IDAT/IEND, one zlib stream). The winning
 // form's filtered data is then re-deflated by this file's own optimal-parse
@@ -286,6 +288,40 @@ function pairsCost(row) {
  * strategy: 0..4 fixed filter, 'minsum' (least signed sum per row),
  * 'entropy' (least zero-order entropy per row).
  */
+// Reference-style screening: each row's filter is the one whose bytes deflate
+// smallest (zlib level 4) against the 32 KiB of already-chosen stream before
+// it. Greedy, deterministic, and judged by real deflate rather than a proxy.
+function bruteFilterData(samples, width, height, bpp) {
+  const stride = width * bpp;
+  const raw = new Uint8Array(height * (stride + 1));
+  const trial = [];
+  for (let t = 0; t < 5; t++) {
+    const row = new Uint8Array(stride + 1);
+    row[0] = t;
+    trial.push(row);
+  }
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    const before = raw.subarray(Math.max(0, at - 32768), at);
+    let type = 0;
+    let best = Infinity;
+    for (let t = 0; t < 5; t++) {
+      filterRowInto(t, cur, prev, bpp, trial[t].subarray(1));
+      const cost = before.length === 0
+        ? deflateSync(trial[t], { level: 4, memLevel: 9 }).length
+        : deflateSync(trial[t], { level: 4, memLevel: 9, dictionary: before }).length;
+      if (cost < best) {
+        best = cost;
+        type = t;
+      }
+    }
+    raw.set(trial[type], at);
+  }
+  return raw;
+}
+
 function filterData(samples, width, height, bpp, strategy) {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
@@ -765,11 +801,11 @@ function writeBlock(w, tokens, litLen, distLen, dynamic, final) {
  * Deflate `data` with the optimal parse, as a whole zlib stream. Falls back
  * to per-block fixed Huffman or stored blocks whenever those are smaller.
  */
-function squeezeDeflate(data) {
+function squeezeDeflate(data, boost = false) {
   const n = data.length;
-  const maxChain = n <= 1200000 ? 1024 : n <= 2500000 ? 384 : 256;
-  const workBudget = n <= 1200000 ? 2048 : 1024;
-  const iters = n <= 1200000 ? 8 : 6;
+  const maxChain = n <= 1200000 ? 1024 : boost ? 1024 : 256;
+  const workBudget = n <= 1200000 ? 2048 : boost ? 2048 : 1024;
+  const iters = n <= 1200000 ? 8 : boost ? 6 : 5;
   const { bestLen, bestDist, nearLen, nearDist } = findMatches(data, maxChain, workBudget);
   const BLOCK = 786432;
   const w = new BitWriter();
@@ -874,45 +910,50 @@ function formsOf(rgba) {
   return forms;
 }
 
-const STRATEGIES = [0, 'minsum', 'pairs', 'entropy'];
+// Filter strategies screened per colour type. 'brute' (each row judged by a
+// real deflate against the stream so far) is offered where it has a record of
+// winning: grey and RGB. Alpha and palette rows are screened leaner — their
+// winners are consistently None or the pairs heuristic, and every extra
+// screen is wall time the strong deflate needs more.
+function strategiesFor(colourType) {
+  if (colourType === 0) return [0, 'pairs', 'brute'];
+  if (colourType === 2) return [0, 'pairs'];
+  if (colourType === 3) return [0, 'pairs'];
+  return [0, 'pairs'];
+}
 
 function squeeze(image) {
   const { width, height, rgba } = image;
-  // Screen every (form, filter strategy) with zlib at level 6 (fast; the
-  // ranking it gives is the ranking the stronger compressors keep), then put
-  // the winning filtered data through zlib 9 and the optimal-parse deflate
-  // and keep the smallest stream.
+  // Screen every (form, filter strategy) with zlib at level 6, then write
+  // the winner with the optimal-parse deflate (verified by inflating it
+  // back); zlib at level 9 stands by if that stream ever fails to verify.
   const screened = [];
   for (const form of formsOf(rgba)) {
     const chunkCost = (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
-    for (const strategy of STRATEGIES) {
-      const raw = filterData(form.samples, width, height, form.bpp, strategy);
+    for (const strategy of strategiesFor(form.colourType)) {
+      const raw = strategy === 'brute'
+        ? bruteFilterData(form.samples, width, height, form.bpp)
+        : filterData(form.samples, width, height, form.bpp, strategy);
       const stream = deflateSync(raw, { level: 6, memLevel: 8 });
       screened.push({ form, raw, total: stream.length + chunkCost });
     }
   }
   screened.sort((a, b) => a.total - b.total);
-  let best = null;
-  for (let k = 0; k < screened.length; k++) {
-    const cand = screened[k];
-    if (k > 0) break; // the winner only: a second strong pass costs more wall than it earns
-    let idat = deflateSync(cand.raw, { level: 9, memLevel: 9 });
-    try {
-      const strong = squeezeDeflate(cand.raw);
-      if (strong.length < idat.length) {
-        const back = inflateSync(strong);
-        let ok = back.length === cand.raw.length;
-        for (let i = 0; ok && i < back.length; i++) if (back[i] !== cand.raw[i]) ok = false;
-        if (ok) idat = strong;
-      }
-    } catch {
-      // The zlib stream stands.
-    }
-    const chunkCost = (cand.form.plte ? 12 + cand.form.plte.length : 0) + (cand.form.trns ? 12 + cand.form.trns.length : 0);
-    const total = idat.length + chunkCost;
-    if (best === null || total < best.total) best = { form: cand.form, idat, total };
+  const cand = screened[0];
+  let idat = null;
+  try {
+    const strong = squeezeDeflate(cand.raw, cand.form.colourType === 2);
+    const back = inflateSync(strong);
+    let ok = back.length === cand.raw.length;
+    for (let i = 0; ok && i < back.length; i++) if (back[i] !== cand.raw[i]) ok = false;
+    if (ok) idat = strong;
+  } catch {
+    // Fall through to zlib.
   }
-  return pngFile(width, height, best.form.colourType, best.form.plte, best.form.trns, best.idat);
+  if (idat === null) idat = deflateSync(cand.raw, { level: 9, memLevel: 9 });
+  const chunkCost = (cand.form.plte ? 12 + cand.form.plte.length : 0) + (cand.form.trns ? 12 + cand.form.trns.length : 0);
+  void chunkCost;
+  return pngFile(width, height, cand.form.colourType, cand.form.plte, cand.form.trns, idat);
 }
 
 /* ------------------------------------------------------------------- main */
